@@ -1,0 +1,244 @@
+{
+  "version": "1.0",
+  "cases": [
+    {
+      "id": "case_join_skew_001",
+      "title": "订单大表 JOIN 维度表 — 头部商户热点 Key",
+      "scenario": "JOIN_SKEW",
+      "riskLevel": "CRITICAL",
+      "tags": ["shuffle", "join", "hot-key", "fetch-failed"],
+      "symptoms": [
+        "Stage 10 maxTaskTime 约为 avg 的 28 倍",
+        "单 Task Shuffle Read 超过 120GB",
+        "日志出现 FetchFailedException / stage failed 4 times"
+      ],
+      "rootCause": "JOIN key 为 merchant_id，Top 0.1% 商户贡献约 38% 订单，Shuffle 哈希后集中到极少数 reducer。",
+      "fixSummary": "热点商户单独加盐双分支 JOIN，非热点走普通 JOIN，UNION ALL 合并；开启 AQE skewJoin 作为兜底。",
+      "sqlBefore": "SELECT a.order_id, b.merchant_name FROM dwd_order_detail a JOIN dim_merchant b ON a.merchant_id = b.merchant_id WHERE a.dt = '20260520'",
+      "sqlAfter": "WITH hot_keys AS (SELECT merchant_id FROM dwd_order_detail WHERE dt='20260520' GROUP BY merchant_id HAVING COUNT(*)>100000), salted AS (...), normal AS (...) SELECT * FROM normal UNION ALL SELECT * FROM salted",
+      "sparkConf": {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.skewJoin.enabled": "true"
+      },
+      "metricsBefore": { "durationMin": 95, "skewRatio": 28.5, "failedStage": 10 },
+      "metricsAfter": { "durationMin": 24, "skewRatio": 1.9 },
+      "logSnippet": "ERROR TaskSetManager: Task 45 in stage 10.0 failed 4 times; FetchFailedException",
+      "sopRefs": ["SCENARIO_1", "TUNING_PARAMS"]
+    },
+    {
+      "id": "case_join_skew_002",
+      "title": "用户行为日志 JOIN 画像表 — COUNT DISTINCT 叠加 JOIN 放大倾斜",
+      "scenario": "JOIN_SKEW",
+      "riskLevel": "WARNING",
+      "tags": ["join", "distinct", "shuffle"],
+      "symptoms": [
+        "JOIN 前子查询含 COUNT(DISTINCT device_id)",
+        "Stage 7 Shuffle Write 极度不均",
+        "max/avg Task 时间比 > 8"
+      ],
+      "rootCause": "子查询先做大基数 DISTINCT 再 JOIN，一侧输出仍不均匀；JOIN 阶段继承热点分布。",
+      "fixSummary": "DISTINCT 改两层聚合；JOIN 前对热点 user_id 加盐；小表侧 Broadcast（<200MB 时）。",
+      "sqlBefore": "SELECT t1.user_id, t2.tag FROM (SELECT user_id, COUNT(DISTINCT device_id) c FROM dwd_click_log WHERE dt='20260519' GROUP BY user_id) t1 JOIN dws_user_tag t2 ON t1.user_id = t2.user_id",
+      "sqlAfter": "内层 GROUP BY user_id, device_id 去重后外层 COUNT；JOIN 使用 BROADCAST 提示（经测算小表 86MB）",
+      "metricsBefore": { "durationMin": 67, "skewRatio": 8.2 },
+      "metricsAfter": { "durationMin": 19, "skewRatio": 2.1 },
+      "sopRefs": ["SCENARIO_1", "SCENARIO_6"]
+    },
+    {
+      "id": "case_join_broadcast_003",
+      "title": "事实表 JOIN 维表未 Broadcast 导致无意义 SortMergeJoin",
+      "scenario": "JOIN_SKEW",
+      "riskLevel": "WARNING",
+      "tags": ["broadcast", "shuffle-avoid"],
+      "symptoms": [
+        "EXPLAIN 显示 SortMergeJoin",
+        "右表过滤后仅 45MB 仍走 Shuffle",
+        "端到端耗时 40min+"
+      ],
+      "rootCause": "维表未命中 autoBroadcastJoinThreshold（集群阈值为 10MB），优化器选择 Shuffle Join。",
+      "fixSummary": "子查询内预过滤维表并 /*+ BROADCAST */；或将 spark.sql.autoBroadcastJoinThreshold 调至 200MB（需评估 Driver 内存）。",
+      "sparkConf": {
+        "spark.sql.autoBroadcastJoinThreshold": "209715200"
+      },
+      "metricsBefore": { "durationMin": 42 },
+      "metricsAfter": { "durationMin": 6 },
+      "sopRefs": ["SCENARIO_2"]
+    },
+    {
+      "id": "case_aggregate_skew_001",
+      "title": "按省份 GROUP BY 聚合 — 直辖市数据量异常集中",
+      "scenario": "AGGREGATE_SKEW",
+      "riskLevel": "CRITICAL",
+      "tags": ["group-by", "salt", "spill"],
+      "symptoms": [
+        "Stage 6 SortAggregate 单 Task 耗时 20min+",
+        "spillToDiskBytes 单 Stage 超 30GB",
+        "max/avg 记录数比 > 15"
+      ],
+      "rootCause": "province_code 中京沪粤三省占全量 52%，GROUP BY 后单分区承载过半聚合状态。",
+      "fixSummary": "两阶段聚合：局部 CONCAT(province, '_', rand_bucket) 预聚合，再按 province 去盐汇总。",
+      "sqlBefore": "SELECT province_code, SUM(gmv), COUNT(DISTINCT user_id) FROM dws_trade_agg WHERE dt='20260518' GROUP BY province_code",
+      "sqlAfter": "WITH partial AS (SELECT CONCAT(province_code,'_',CAST(FLOOR(RAND()*20) AS INT)) sk, SUM(gmv) s, COUNT(DISTINCT user_id) u FROM ... GROUP BY sk) SELECT SUBSTRING_INDEX(sk,'_',1) province_code, SUM(s), SUM(u) FROM partial GROUP BY 1",
+      "metricsBefore": { "durationMin": 78, "skewRatio": 15.3 },
+      "metricsAfter": { "durationMin": 21, "skewRatio": 2.4 },
+      "sopRefs": ["SCENARIO_4", "SCENARIO_6"]
+    },
+    {
+      "id": "case_aggregate_skew_002",
+      "title": "日志表按 app_id 聚合 — 头部 App 长尾 OOM 边缘",
+      "scenario": "AGGREGATE_SKEW",
+      "riskLevel": "WARNING",
+      "tags": ["aggregate", "hot-key", "memory"],
+      "symptoms": [
+        "少数 Task GC 时间占比 > 40%",
+        "聚合 Stage 存在 12GB+ Spill",
+        "整体未 Fail 但 SLA 超时"
+      ],
+      "rootCause": "Top 5 app_id 占 61% 日志条数，单 Task 聚合缓冲区过大。",
+      "fixSummary": "热点 app_id 名单独立聚合后 UNION；其余 app 正常 GROUP BY；配合提高 memoryOverhead。",
+      "sparkConf": {
+        "spark.executor.memoryOverhead": "4g"
+      },
+      "metricsBefore": { "durationMin": 110, "skewRatio": 11.0 },
+      "metricsAfter": { "durationMin": 35, "skewRatio": 2.0 },
+      "sopRefs": ["SCENARIO_4", "SCENARIO_5"]
+    },
+    {
+      "id": "case_oom_001",
+      "title": "SortAggregate 击穿 YARN 16GB 容器 — memoryOverhead 不足",
+      "scenario": "OOM",
+      "riskLevel": "CRITICAL",
+      "tags": ["yarn-kill", "memory", "overhead"],
+      "symptoms": [
+        "Container killed by YARN for exceeding memory limits. 16.5 GB of 16 GB used",
+        "java.lang.OutOfMemoryError: Java heap space",
+        "Stage 6 spillToDisk > 32GB"
+      ],
+      "rootCause": "executor.memory=12g + 默认 10% overhead，Unsafe 聚合与 Netty Direct Memory 挤占堆外，物理内存超限。",
+      "fixSummary": "调整为 memory 8g + overhead 8g；降低 executor.cores；SQL 改两阶段聚合减少单 Task 状态。",
+      "sparkConf": {
+        "spark.executor.memory": "8g",
+        "spark.executor.memoryOverhead": "8g",
+        "spark.executor.cores": "4"
+      },
+      "metricsBefore": { "durationMin": 0, "oomStage": 6 },
+      "metricsAfter": { "durationMin": 18 },
+      "logSnippet": "Diagnostics: Container killed by YARN for exceeding memory limits",
+      "sopRefs": ["SCENARIO_4", "TUNING_PARAMS"]
+    },
+    {
+      "id": "case_oom_002",
+      "title": "窗口函数 PARTITION BY 超高基数 key — 单分区排序 OOM",
+      "scenario": "OOM",
+      "riskLevel": "CRITICAL",
+      "tags": ["window", "sort", "oom"],
+      "symptoms": [
+        "WindowExec Stage 频繁 Spill 仍 OOM",
+        "单个 key 分区行数 > 8000 万",
+        "Executor 143 退出码"
+      ],
+      "rootCause": "ROW_NUMBER() OVER (PARTITION BY campaign_id) 中少数 campaign 数据量极大，单 Task 无法容纳排序缓冲。",
+      "fixSummary": "按 SCENARIO_5 拆分热点 campaign 与非热点双分支；热点分支增加随机子分区键。",
+      "metricsBefore": { "durationMin": 0, "failedStage": 9 },
+      "metricsAfter": { "durationMin": 42 },
+      "sopRefs": ["SCENARIO_5"]
+    },
+    {
+      "id": "case_oom_003",
+      "title": "Broadcast 过大维表拖垮 Driver",
+      "scenario": "OOM",
+      "riskLevel": "WARNING",
+      "tags": ["broadcast", "driver-oom"],
+      "symptoms": [
+        "Driver 日志 GC overhead limit exceeded",
+        "BroadcastExchange 阶段卡住",
+        "维表估算 1.8GB 仍被 Broadcast"
+      ],
+      "rootCause": "统计信息过期导致优化器误判小表；强行 BROADCAST hint 触发 Driver 收集超大表。",
+      "fixSummary": "移除 Broadcast hint；ANALYZE TABLE 刷新统计；改 Shuffle Join 或 map-side 预聚合维表。",
+      "metricsBefore": { "durationMin": 0 },
+      "metricsAfter": { "durationMin": 31 },
+      "sopRefs": ["SCENARIO_2"]
+    },
+    {
+      "id": "case_small_files_001",
+      "title": "ODS 层每秒落盘 — 单 Job 触发 2 万 Task",
+      "scenario": "SMALL_FILES",
+      "riskLevel": "WARNING",
+      "tags": ["small-file", "map-output-tracker", "metadata"],
+      "symptoms": [
+        "Submitting 20000 missing tasks",
+        "MapOutputTracker Fetching outputs 反复超时",
+        "单 Task shuffleRead < 64KB"
+      ],
+      "rootCause": "上游 Kafka2HDFS 小文件未合并，读取时分区数等于文件数，Driver 协调开销主导。",
+      "fixSummary": "读前 repartition(400) 或开启 AQE coalescePartitions；源表每日 merge 小文件；调大 maxPartitionBytes。",
+      "sparkConf": {
+        "spark.sql.files.maxPartitionBytes": "268435456",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.adaptive.advisoryPartitionSizeInBytes": "268435456"
+      },
+      "metricsBefore": { "durationMin": 55, "taskCount": 20000 },
+      "metricsAfter": { "durationMin": 8, "taskCount": 420 },
+      "logSnippet": "WARN MapOutputTrackerMaster: Fetching outputs for stage 14 timed out",
+      "sopRefs": ["SCENARIO_7"]
+    },
+    {
+      "id": "case_small_files_002",
+      "title": "INSERT OVERWRITE 产出 8 万个小 Parquet — 下游读爆 Task",
+      "scenario": "SMALL_FILES",
+      "riskLevel": "INFO",
+      "tags": ["write", "coalesce", "partition"],
+      "symptoms": [
+        "写入 Job 成功但下游读 Job Task 数 80000+",
+        "HDFS avg block size 32KB",
+        "AQE 日志 Coalescing 80000 partitions to 200"
+      ],
+      "rootCause": "写入未指定合理分区数，按原始 shuffle 分区数落盘，每个分区一个文件。",
+      "fixSummary": "INSERT 前 coalesce(200) 或按 dt 动态分区控制文件数；启用 mergeSchema 前先做 compact。",
+      "sqlBefore": "INSERT OVERWRITE TABLE dwd_event_di PARTITION(dt) SELECT * FROM tmp_event",
+      "sqlAfter": "INSERT OVERWRITE ... SELECT /*+ COALESCE(200) */ * FROM (SELECT ... FROM tmp_event DISTRIBUTE BY dt)",
+      "metricsBefore": { "durationMin": 120, "outputFiles": 80000 },
+      "metricsAfter": { "durationMin": 14, "outputFiles": 200 },
+      "sopRefs": ["SCENARIO_7"]
+    },
+    {
+      "id": "case_null_skew_001",
+      "title": "LEFT JOIN 键 NULL 占比 42% — 单分区哈希堆积",
+      "scenario": "JOIN_SKEW",
+      "riskLevel": "WARNING",
+      "tags": ["null", "join"],
+      "symptoms": [
+        "探查 SQL 显示 NULL key cnt 占比 42%",
+        "Stage 5 单 Task 耗时 8x 于 median",
+        "Shuffle Read 呈极端尖峰"
+      ],
+      "rootCause": "NULL 在 Shuffle 分区哈希到同一 reducer，LEFT JOIN 放大了 NULL 侧数据保留。",
+      "fixSummary": "过滤业务无用 NULL：WHERE key IS NOT NULL；或 COALESCE(key, CONCAT('NULL_', FLOOR(RAND()*100))) 双表对齐。",
+      "sqlBefore": "SELECT a.*, b.attr FROM fact a LEFT JOIN dim b ON a.link_id = b.link_id",
+      "sqlAfter": "事实表 WHERE link_id IS NOT NULL 再 JOIN；必须保留 NULL 时用 COALESCE 随机打散",
+      "metricsBefore": { "skewRatio": 7.8 },
+      "metricsAfter": { "skewRatio": 1.5 },
+      "sopRefs": ["SCENARIO_3"]
+    },
+    {
+      "id": "case_distinct_001",
+      "title": "日活 COUNT DISTINCT 用户 — 单 Stage 全量去重 OOM",
+      "scenario": "AGGREGATE_SKEW",
+      "riskLevel": "CRITICAL",
+      "tags": ["count-distinct", "shuffle"],
+      "symptoms": [
+        "HashAggregate 后接 Exchange single partition",
+        "uid 基数 3.2 亿",
+        "Task OOM 前 Spill 达 48GB"
+      ],
+      "rootCause": "单层 COUNT(DISTINCT uid) 产生全局去重 Shuffle，单 Task 无法承载。",
+      "fixSummary": "改 GROUP BY date, uid 内层 + COUNT 外层；或 approx_count_distinct 近似（业务允许时）。",
+      "sqlBefore": "SELECT dt, COUNT(DISTINCT user_id) uv FROM dwd_active_log GROUP BY dt",
+      "sqlAfter": "SELECT dt, COUNT(user_id) uv FROM (SELECT dt, user_id FROM dwd_active_log GROUP BY dt, user_id) t GROUP BY dt",
+      "metricsBefore": { "durationMin": 0 },
+      "metricsAfter": { "durationMin": 26 },
+      "sopRefs": ["SCENARIO_6"]
+    }
+  ]
+}

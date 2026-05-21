@@ -1,0 +1,139 @@
+{
+  "==================== ODS 层：原始数据同步层 ====================": {},
+  
+  "ods_mysql_orders": {
+    "alias": ["订单业务表", "业务库订单主表"],
+    "description": "抽取自业务MySQL的订单主表，包含每笔订单的全局状态。",
+    "columns": ["id (主键)", "order_sn (订单号)", "user_id", "total_amount", "pay_amount", "order_status", "create_time", "update_time"],
+    "upstream": ["MySQL_Business_DB.t_order"],
+    "downstream": ["dwd_trade_order_detail"]
+  },
+  "ods_mysql_order_item": {
+    "alias": ["订单商品明细表", "子订单表"],
+    "description": "抽取自业务MySQL的订单商品快照明细，记录订单中每件商品的单价与数量。",
+    "columns": ["id", "order_id", "sku_id", "sku_name", "sku_price", "sku_quantity", "promotion_id"],
+    "upstream": ["MySQL_Business_DB.t_order_item"],
+    "downstream": ["dwd_trade_order_detail"]
+  },
+  "ods_mysql_users": {
+    "alias": ["用户注册业务表"],
+    "description": "业务库用户注册及账号基础信息表。",
+    "columns": ["id", "username", "gender", "birthday", "register_time", "source_type"],
+    "upstream": ["MySQL_Business_DB.t_user_info"],
+    "downstream": ["dim_user_info_df"]
+  },
+  "ods_log_click_stream": {
+    "alias": ["埋点日志原始表", "点击流埋点"],
+    "description": "App及Web端打点上报的原始用户行为日志，通过Flume/Kafka同步落地。",
+    "columns": ["log_id", "user_id", "device_id", "ip", "page_id", "action_type", "action_json", "client_time"],
+    "upstream": ["Kafka_Topic_User_Behavior"],
+    "downstream": ["dwd_user_click_log_di"]
+  },
+  "ods_mysql_product_sku": {
+    "alias": ["商品SKU主表"],
+    "description": "电商底层商品库存量单元（SKU）基础属性表。",
+    "columns": ["id", "spu_id", "sku_name", "price", "stock", "category_id", "brand_id"],
+    "upstream": ["MySQL_Business_DB.t_product_sku"],
+    "downstream": ["dim_product_item_df"]
+  },
+
+  "==================== DIM 层：维度高内聚层 ====================": {},
+
+  "dim_user_info_df": {
+    "alias": ["用户维度表", "用户全量表"],
+    "description": "融合了业务基础数据与标签特征的用户全量日切维表（T-1）。",
+    "columns": ["user_id (主键)", "username", "gender", "age_group", "city_id", "city_name", "province_name", "user_level", "is_vip", "active_status", "dt (分区键)"],
+    "upstream": ["ods_mysql_users"],
+    "downstream": ["dwd_trade_order_detail", "dws_user_trade_1d"]
+  },
+  "dim_product_item_df": {
+    "alias": ["商品维度表", "品类货品表"],
+    "description": "全量商品属性、品牌、类目层级拓扑维表。",
+    "columns": ["sku_id (主键)", "sku_name", "spu_id", "brand_id", "brand_name", "category_first_id", "category_first_name", "category_second_id", "category_second_name", "dt (分区键)"],
+    "upstream": ["ods_mysql_product_sku"],
+    "downstream": ["dwd_trade_order_detail", "dws_product_sales_1d"]
+  },
+
+  "==================== DWD 层：核心明细事实宽表层（支持20+维度与20+指标） ====================": {},
+
+  "dwd_trade_order_detail": {
+    "alias": ["交易明细宽表", "订单明细宽表", "交易流水表"],
+    "description": "【核心大表1】全站交易订单最细粒度事实宽表。高度关联用户、商品、地域等全量上下文，覆盖20维度及20指标，单日增量数亿级别。",
+    "columns": [
+      "--- [DIMENSIONS / 维度 20个] ---",
+      "order_id (主键)", "parent_order_id (父订单ID)", "user_id (买家ID)", "shop_id (店铺ID)", "merchant_id (商家ID)", "item_id (SPU_ID)", "sku_id (商品最小单元ID)", "category_first_id (一级类目)", "category_second_id (二级类目)", "brand_id (品牌ID)", "province_id (省份ID)", "city_id (城市ID)", "device_type (下单设备类型)", "os_platform (客户端操作系统)", "source_channel (流量来源渠道)", "promotion_id (营销活动ID)", "coupon_id (优惠券ID)", "pay_method (支付渠道:微信/支付宝等)", "order_status (订单终态)", "dt (核心时间分区键，格式yyyyMMdd)",
+      "--- [METRICS / 指标 20个] ---",
+      "original_amount (商品原价总额)", "discount_amount (活动减免金额)", "coupon_amount (优惠券抵扣金额)", "points_deduction_amount (积分抵扣金额)", "shipping_fee (物流运费)", "actual_pay_amount (买家实付金额)", "tax_amount (跨境税费)", "item_count (购买商品件数)", "refund_amount (退款金额)", "refund_count (退款件数)", "cost_price (货品进货成本)", "gross_profit (订单毛利)", "commission_fee (平台抽成佣金)", "platform_subsidy_amount (平台补贴)", "merchant_subsidy_amount (商家让利)", "user_pay_score (用户信用积分)", "delivery_duration_hours (发货时效)", "pay_to_ship_minutes (支付到发货耗时)", "ship_to_receive_hours (物流全链路耗时)", "order_weight_grams (货品重量克数)"
+    ],
+    "upstream": ["ods_mysql_orders", "ods_mysql_order_item", "dim_user_info_df", "dim_product_item_df"],
+    "downstream": ["dws_user_trade_1d", "dws_product_sales_1d", "ads_gmv_realtime_board"]
+  },
+
+  "dwd_user_click_log_di": {
+    "alias": ["流量点击日志表", "行为明细宽表", "用户轨迹表"],
+    "description": "【核心大表2】全站用户App/Web行为明细事实宽表。高并发高吞吐，包含完整AB测试套件、页面路径和会话指标，覆盖20维度及20指标。",
+    "columns": [
+      "--- [DIMENSIONS / 维度 20个] ---",
+      "log_id (唯一日志序列号)", "user_id (登录用户ID)", "device_id (硬件唯一标识)", "imei (移动设备国际身份码)", "ip_address (用户访问IP)", "network_type (5G/WiFi等)", "app_version (当前App版本号)", "os_type (系统类型:Android/iOS)", "os_version (系统版本号)", "page_id (当前浏览页面ID)", "target_page_id (目标跳转页面ID)", "element_id (点击/曝光的组件ID)", "element_type (组件类型:横幅/商品/按钮)", "action_type (动作:click/exposure/slide)", "session_id (用户会话生存ID)", "ab_test_group (AB测试分流标签)", "search_keyword (若为搜索页，记录关键词)", "recommend_strategy_id (推荐算法模型ID)", "referrer_url (上游来源链接)", "dt (日期分区键，格式yyyyMMdd)",
+      "--- [METRICS / 指标 20个] ---",
+      "click_count (单次事件触发点击数)", "exposure_count (单次事件触发曝光数)", "page_duration_ms (当前页面停留时长毫秒)", "scroll_depth_percentage (页面纵向滚动深度百分比)", "stay_duration_seconds (有效停留秒数)", "element_position_index (组件在列表中的绝对排位)", "load_duration_ms (页面渲染加载耗时)", "api_response_time_ms (底层核心API响应时效)", "image_load_fail_count (网络渲染图片失败数)", "network_latency_ms (客户端网络延迟)", "user_active_score (用户实时活跃活跃度权重)", "historical_click_rate (该用户对该类型组件的历史点击率)", "cart_add_count (加购件数)", "wishlist_add_count (收藏件数)", "share_count (分享转发次数)", "comment_count (评论发表数)", "video_play_seconds (若含视频，播放时长秒)", "video_total_seconds (视频总长度)", "ad_click_count (广告跳转触发数)", "bounce_flag (是否直接跳出App: 0/1)"
+    ],
+    "upstream": ["ods_log_click_stream"],
+    "downstream": ["dws_user_behavior_1d", "ads_user_retention_funnel", "ads_traffic_source_analysis"]
+  },
+
+  "==================== DWS 层：轻度汇总服务层 ====================": {},
+
+  "dws_user_trade_1d": {
+    "alias": ["用户交易日汇总表"],
+    "description": "以单日用户粒度聚合的交易轻度汇总表，用于用户高频复购、价值分类分析。",
+    "columns": ["user_id", "login_name", "order_count_1d", "pay_amount_1d", "refund_amount_1d", "sku_kind_count_1d", "dt"],
+    "upstream": ["dwd_trade_order_detail", "dim_user_info_df"],
+    "downstream": ["ads_user_retention_funnel"]
+  },
+  "dws_product_sales_1d": {
+    "alias": ["商品销售日汇总表", "SKU排行服务表"],
+    "description": "按商品SKU粒度汇总的每日销售额、销量及退货率事实表。",
+    "columns": ["sku_id", "sku_name", "category_first_name", "sales_volume_1d", "sales_amount_1d", "refund_rate_1d", "dt"],
+    "upstream": ["dwd_trade_order_detail", "dim_product_item_df"],
+    "downstream": ["ads_merchant_rank_top_n"]
+  },
+  "dws_user_behavior_1d": {
+    "alias": ["用户行为行为轻度汇总表"],
+    "description": "每日各用户维度的PV、UV、总时长、跳出率聚合表。",
+    "columns": ["user_id", "pv_count", "click_count", "total_duration_seconds", "cart_count", "dt"],
+    "upstream": ["dwd_user_click_log_di"],
+    "downstream": ["ads_user_retention_funnel"]
+  },
+
+  "==================== ADS 层：应用数据大屏层 ====================": {},
+
+  "ads_gmv_realtime_board": {
+    "alias": ["实时GMV大屏大表", "核心业绩指标看板"],
+    "description": "面向公司高管和运营总监的实时交易核心大屏数据源。",
+    "columns": ["realtime_timestamp", "total_gmv_today", "order_count_today", "pay_user_count_today", "target_completion_rate"],
+    "upstream": ["dwd_trade_order_detail"],
+    "downstream": ["BI_Data_Visualization_Platform"]
+  },
+  "ads_user_retention_funnel": {
+    "alias": ["用户留存漏斗模型", "转化率大盘表"],
+    "description": "计算全站用户从曝光-点击-加购-下单-复购的经典漏斗转化与留存指标。",
+    "columns": ["dt", "step_1_exposure_uv", "step_2_click_uv", "step_3_cart_uv", "step_4_order_uv", "retention_3d_rate"],
+    "upstream": ["dws_user_behavior_1d", "dws_user_trade_1d"],
+    "downstream": ["BI_Marketing_Dashboard"]
+  },
+  "ads_merchant_rank_top_n": {
+    "alias": ["商家销售及品牌爆款排行榜"],
+    "description": "输出行业、一级类目下按GMV排序的TOP N商家与商品名单。",
+    "columns": ["dt", "category_first_name", "rank_position", "merchant_id", "merchant_name", "sales_amount_total"],
+    "upstream": ["dws_product_sales_1d"],
+    "downstream": ["Merchant_Operations_App"]
+  },
+  "ads_traffic_source_analysis": {
+    "alias": ["渠道流量转化分析表"],
+    "description": "评估各外部投放渠道（如抖音、百度、应用商店）引入流量的ROI与留存表现。",
+    "columns": ["dt", "source_channel", "new_user_count", "active_user_count", "roi_ratio", "bounce_rate"],
+    "upstream": ["dwd_user_click_log_di"],
+    "downstream": ["Marketing_投放效果监控大屏"]
+  }
+}

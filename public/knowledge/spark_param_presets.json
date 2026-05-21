@@ -1,0 +1,186 @@
+{
+  "version": "1.0",
+  "clusterProfile": {
+    "sparkVersion": "3.4.2",
+    "yarnContainerMemoryGb": 16,
+    "defaultExecutorCores": 4,
+    "notes": "spark.executor.memory + spark.executor.memoryOverhead 之和必须严格小于 YARN 容器内存上限；调参后需观察 YARN 物理内存曲线"
+  },
+  "presets": [
+    {
+      "id": "preset_oom_emergency",
+      "name": "OOM 急救包 · 内存结构重平衡",
+      "scenario": "OOM",
+      "priority": 10,
+      "description": "YARN 杀容器 / Java heap OOM / 大规模 Spill 同时出现时的首选止血组合",
+      "whenToUse": [
+        "日志含 killed by YARN for exceeding memory limits",
+        "SortAggregate 或 WindowExec 阶段 spillToDisk > 10GB",
+        "SparkOutOfMemoryError / Unable to acquire memory"
+      ],
+      "params": {
+        "spark.executor.memory": "8g",
+        "spark.executor.memoryOverhead": "8g",
+        "spark.executor.cores": "4",
+        "spark.memory.offHeap.enabled": "false",
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true"
+      },
+      "warnings": [
+        "8g+8g=16g 贴满容器上限，无缓冲；资源允许时建议 YARN 容器升至 20g 再按 10g+10g 分配",
+        "降低 cores 会减少并行度，需评估 SLA"
+      ]
+    },
+    {
+      "id": "preset_oom_agg_skew",
+      "name": "OOM · 高基数聚合辅助包",
+      "scenario": "OOM",
+      "priority": 20,
+      "description": "GROUP BY / DISTINCT 导致聚合缓冲区过大时的辅助参数（需配合 SQL 两阶段改写）",
+      "whenToUse": [
+        "AGGREGATE_SKEW 或 COUNT DISTINCT 场景",
+        "聚合 Stage 单 Task 记录数远超 P99"
+      ],
+      "params": {
+        "spark.sql.shuffle.partitions": "800",
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.skewJoin.enabled": "true",
+        "spark.sql.adaptive.advisoryPartitionSizeInBytes": "134217728",
+        "spark.sql.autoBroadcastJoinThreshold": "52428800"
+      },
+      "warnings": [
+        "shuffle.partitions 过大增加调度开销，需结合数据量调整",
+        "不能替代 SQL 层两阶段聚合"
+      ]
+    },
+    {
+      "id": "preset_join_skew_aqe",
+      "name": "JOIN 倾斜 · AQE SkewJoin 标准包",
+      "scenario": "JOIN_SKEW",
+      "priority": 10,
+      "description": "Shuffle Join 长尾、热点 Key 场景的基础自适应倾斜参数（Spark 3.x）",
+      "whenToUse": [
+        "maxTaskTimeMs / avgTaskTimeMs > 5",
+        "Shuffle Read 极端不均衡但尚未 Fail",
+        "SortMergeJoin + Exchange 耗时占比过高"
+      ],
+      "params": {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.skewJoin.enabled": "true",
+        "spark.sql.adaptive.skewJoin.skewedPartitionFactor": "5",
+        "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "268435456",
+        "spark.sql.adaptive.optimizeSkewsInRebalancePartitions.enabled": "true"
+      },
+      "warnings": [
+        "AQE 对大表 JOIN 大表双侧热点效果有限，极端场景仍需手动加盐",
+        "需确保 spark.sql.adaptive.enabled=true 才生效"
+      ]
+    },
+    {
+      "id": "preset_join_broadcast",
+      "name": "JOIN 优化 · 放宽 Broadcast 阈值",
+      "scenario": "JOIN_SKEW",
+      "priority": 30,
+      "description": "维表经过滤后 <200MB 但未自动 Broadcast 时使用",
+      "whenToUse": [
+        "EXPLAIN 显示 SortMergeJoin 且右表实际很小",
+        "维表经 WHERE 过滤后体积骤降"
+      ],
+      "params": {
+        "spark.sql.autoBroadcastJoinThreshold": "209715200",
+        "spark.sql.adaptive.enabled": "true"
+      },
+      "warnings": [
+        "维表超过 200MB 时禁止盲目 Broadcast，会导致 Driver OOM",
+        "提交前用 spark.sql.statistics 或实际文件大小核验"
+      ]
+    },
+    {
+      "id": "preset_aggregate_skew",
+      "name": "聚合倾斜 · Shuffle 分区与 AQE 组合",
+      "scenario": "AGGREGATE_SKEW",
+      "priority": 15,
+      "description": "GROUP BY / DISTINCT 倾斜时的分区与自适应合并策略",
+      "whenToUse": [
+        "GROUP BY key 探查 Top Key 占比 > 30%",
+        "聚合 Stage 存在严重长尾"
+      ],
+      "params": {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.parallelismFirst": "false",
+        "spark.sql.shuffle.partitions": "600",
+        "spark.sql.adaptive.skewJoin.enabled": "true"
+      },
+      "warnings": [
+        "根本解法仍是 SQL 加盐两阶段聚合",
+        "COUNT DISTINCT 需改写法，参数 alone 无法根治"
+      ]
+    },
+    {
+      "id": "preset_small_files_read",
+      "name": "小文件 · 读取合并标准包",
+      "scenario": "SMALL_FILES",
+      "priority": 10,
+      "description": "上游产出海量小文件导致 Task 数爆炸、MapOutputTracker 卡顿",
+      "whenToUse": [
+        "Task 数量 > 5000 且单 Task 处理量 < 1MB",
+        "日志频繁 MapOutputTracker Fetching outputs",
+        "HDFS 平均 block size < 1MB"
+      ],
+      "params": {
+        "spark.sql.files.maxPartitionBytes": "268435456",
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.adaptive.advisoryPartitionSizeInBytes": "268435456",
+        "spark.sql.adaptive.coalescePartitions.parallelismFirst": "false"
+      },
+      "warnings": [
+        "maxPartitionBytes 过大可能单分区 OOM，需与 executor.memory 联动",
+        "源表治理（合并小文件）优于仅靠参数"
+      ]
+    },
+    {
+      "id": "preset_small_files_write",
+      "name": "小文件 · 写入控制文件数",
+      "scenario": "SMALL_FILES",
+      "priority": 20,
+      "description": "INSERT/OVERWRITE 避免产出过多 partition 文件",
+      "whenToUse": [
+        "写入后下游读 Job Task 数与 shuffle 分区数一致",
+        "分区目录下文件数 > 1000"
+      ],
+      "params": {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.shuffle.partitions": "200"
+      },
+      "warnings": [
+        "建议在 SQL 层显式 coalesce/repartition，参数仅辅助",
+        "动态分区写入注意单分区文件数上限"
+      ]
+    },
+    {
+      "id": "preset_general_stable",
+      "name": "通用稳态 · AQE 基础开启",
+      "scenario": "GENERAL",
+      "priority": 100,
+      "description": "无明确事故类型时的保守自适应基线（新任务默认模板）",
+      "whenToUse": [
+        "新任务上线前基线配置",
+        "不确定倾斜类型时的起步参数"
+      ],
+      "params": {
+        "spark.sql.adaptive.enabled": "true",
+        "spark.sql.adaptive.coalescePartitions.enabled": "true",
+        "spark.sql.adaptive.skewJoin.enabled": "true",
+        "spark.sql.adaptive.skewJoin.skewedPartitionFactor": "5",
+        "spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes": "268435456"
+      },
+      "warnings": [
+        "GENERAL 不能替代场景化 SQL 改写",
+        "与集群资源计划冲突时需下调 shuffle.partitions"
+      ]
+    }
+  ]
+}
